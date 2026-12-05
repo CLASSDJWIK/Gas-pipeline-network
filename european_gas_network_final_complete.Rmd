@@ -1,0 +1,498 @@
+---
+title: "European Natural Gas Pipeline Network"
+subtitle: "Katz centrality, network power, and weighted flows"
+author: "Advanced Data Science — Data Challenge"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    theme: flatly
+    highlight: tango
+    code_folding: show
+    fig_width: 11
+    fig_height: 7
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.align = "center", dpi = 130)
+```
+
+
+The nodes in this network are countries; an undirected edge indicates a pipeline link between two countries and its **weight is the cumulative gas flow** associated with that link. We answer three questions:
+
+1. How do **weighted Katz centrality** and **network power** compare?
+2. Which countries are **powerful but not central**, and which are **central but not powerful**?
+3. How does the network look when **node area represents each metric** and **edge width represents gas flow**?
+
+
+# Data and Network Preparation
+
+## Libraries
+```{r packages}
+# Run once, if necessary:
+# install.packages(c("igraph", "dplyr", "ggplot2", "ggraph",
+#                    "tidygraph", "ggrepel", "knitr", "scales", "patchwork", "lpSolve"))
+library(igraph)
+library(dplyr)
+library(ggplot2)
+library(ggraph)
+library(tidygraph)
+library(knitr)
+library(scales)
+library(patchwork)
+library(lpSolve)
+```
+
+## Data preparation and network overview
+```{r load-data}
+gas_url <- paste0(
+  "https://users.dimi.uniud.it/~massimo.franceschet/",
+  "ns/plugandplay/challenges/gas/gas.xml"
+)
+
+# For GitHub reproducibility, put gas.xml beside this .Rmd file.
+if (!file.exists("gas.xml")) {
+  tryCatch(
+    download.file(gas_url, destfile = "gas.xml", mode = "wb", quiet = TRUE),
+    error = function(e) {
+      stop("Could not retrieve gas.xml. Download the file manually from: ",
+           gas_url, " and save it beside the Rmd. Details: ",
+           conditionMessage(e))
+    }
+  )
+}
+
+gas <- igraph::read_graph("gas.xml", format = "graphml")
+if ("id" %in% vertex_attr_names(gas)) {
+  gas <- delete_vertex_attr(gas, "id")
+}
+if (is_directed(gas)) stop("The challenge requires an undirected graph.")
+if (!all(c("name", "short_name") %in% vertex_attr_names(gas))) {
+  stop("Expected vertex attributes: name and short_name.")
+}
+if (!("weight" %in% edge_attr_names(gas))) {
+  stop("Missing edge weight attribute: weight.")
+}
+if (anyNA(E(gas)$weight) || any(!is.finite(E(gas)$weight)) ||
+    any(E(gas)$weight <= 0)) {
+  stop("All gas-flow weights must be positive finite values.")
+}
+
+# Combine any parallel undirected links by adding cumulative flows.
+# This has no effect if the supplied graph is already simple.
+if (any_multiple(gas)) {
+  gas <- simplify(gas, remove.multiple = TRUE, remove.loops = FALSE,
+                  edge.attr.comb = list(weight = "sum", "ignore"))
+}
+stopifnot(!anyDuplicated(V(gas)$name))
+
+n <- vcount(gas)
+m <- ecount(gas)
+A <- as.matrix(as_adjacency_matrix(gas, sparse = FALSE, attr = "weight"))
+stopifnot(nrow(A) == n, isTRUE(all.equal(A, t(A))),
+          all(A >= 0), all(is.finite(A)))
+
+network_summary <- tibble(
+  Countries = n,
+  Connections = m,
+  `Connected components` = components(gas)$no,
+  `Total edge weight` = sum(E(gas)$weight),
+  `Median edge weight` = median(E(gas)$weight)
+)
+knitr::kable(network_summary, digits = 3, caption = "Network overview")
+```
+
+The network contains **`r n` countries** and **`r m` weighted connections**. `r if (components(gas)$no == 1) "It forms a single connected component: every country is reachable from every other country through direct or indirect connections." else paste("It contains", components(gas)$no, "connected components.")` 
+
+```{r network-overview-plot, fig.width=11, fig.height=8}
+set.seed(99)
+coords <- layout_with_fr(gas, weights = E(gas)$weight)
+max_flow <- max(E(gas)$weight)
+flow_edges <- igraph::as_data_frame(gas, what = "edges")
+strongest_edges <- flow_edges %>% filter(weight == max_flow)
+strongest_links <- paste(paste(strongest_edges$from, strongest_edges$to, sep = " – "), collapse = "; ")
+E(gas)$strongest <- E(gas)$weight == max_flow
+flow_scale <- function() {
+  scale_edge_width_continuous(name = "Cumulative gas flow",
+    limits = c(0, max_flow), range = c(0, 9),
+    breaks = scales::breaks_pretty(n = 4))
+}
+
+ggraph(gas, layout = "manual", x = coords[, 1], y = coords[, 2]) +
+  geom_edge_link(aes(edge_width = weight, edge_colour = strongest),
+                 alpha = 0.78, lineend = "round") +
+  scale_edge_colour_manual(values = c("FALSE" = "#8394A8", "TRUE" = "#34495E"), guide = "none") +
+  flow_scale() +
+  geom_node_point(size = 3.5, colour = "#314B7C") +
+  geom_node_text(aes(label = short_name), repel = TRUE,
+                 seed = 99, size = 3.5, max.overlaps = Inf) +
+  labs(title = "European gas pipeline network",
+       subtitle = "Equal node sizes; edge width represents cumulative gas flow") +
+  theme_graph(base_family = "sans") + theme(legend.position = "bottom")
+```
+
+
+# Katz vs Power Centrality
+
+## Katz Centrality
+
+With a symmetric weighted adjacency matrix $A$, Katz centrality satisfies
+
+$$
+\mathbf{c} = \alpha A\mathbf{c} + \mathbf{1}, \qquad
+\mathbf{c} = (I-\alpha A)^{-1}\mathbf{1}.
+$$
+
+
+```{r katz}
+rho <- max(Mod(eigen(A, only.values = TRUE)$values))
+stopifnot(rho > 0)
+alpha <- 0.85 / rho
+katz <- as.vector(igraph::alpha_centrality(
+  gas, alpha = alpha, exo = 1, weights = E(gas)$weight
+))
+names(katz) <- V(gas)$name
+katz_residual <- max(abs(katz - (alpha * (A %*% katz) + 1)))
+stopifnot(all(is.finite(katz)), all(katz > 0), katz_residual < 1e-7)
+
+```
+
+```{r score-chart-function}
+plot_node_scores <- function(values, metric, colour) {
+  tab <- tibble(code = V(gas)$short_name, score = as.numeric(values))
+  ggplot(tab, aes(x = score, y = reorder(code, score))) +
+    geom_segment(aes(x = 0, xend = score, yend = reorder(code, score)),
+                 colour = colour, alpha = 0.45, linewidth = 0.7) +
+    geom_point(colour = colour, size = 2.5) +
+    labs(title = paste(metric, "by country"), x = metric, y = NULL) +
+    theme_minimal(base_size = 12) +
+    theme(panel.grid.major.y = element_blank(),
+          panel.grid.minor = element_blank(),
+          plot.title = element_text(face = "bold"))
+}
+```
+
+```{r katz-top-six}
+knitr::kable(
+  tibble(country = V(gas)$name, katz = katz) %>%
+    mutate(rank = rank(-katz, ties.method = "min")) %>%
+    arrange(rank) %>% select(rank, country, katz) %>% slice_head(n = 6),
+  digits = 3, caption = "Top 6 countries by Katz centrality"
+)
+```
+
+## Network Power
+
+
+
+> A node is powerful when it is connected to relatively powerless nodes.
+
+
+
+$$
+p_i = \sum_j \frac{A_{ij}}{p_j}, \qquad
+\mathbf p = A\mathbf p^{\div},
+$$
+
+```{r regularizability}
+# Adapted from the lecture functions make_incidence() and regularify().
+make_incidence <- function(g) {
+  endpoints <- igraph::ends(g, E(g), names = FALSE)
+  H <- matrix(0, nrow = vcount(g), ncol = ecount(g))
+  for (j in seq_len(ecount(g))) {
+    H[endpoints[j, ], j] <- 1
+  }
+  H
+}
+
+regularify <- function(g) {
+  H <- make_incidence(g)
+  n <- vcount(g)
+  m <- ecount(g)
+  # Substitute w = u + 1, with u >= 0.
+  sol <- lpSolve::lp(
+    direction = "max",
+    objective.in = rep(0, m + 1),
+    const.mat = cbind(H, rep(-1, n)),
+    const.dir = rep("=", n),
+    const.rhs = -rowSums(H)
+  )
+  if (sol$status == 2L) return(NULL) # Infeasible
+  if (sol$status != 0L) stop("LP solver failed: status ", sol$status)
+  w <- sol$solution[seq_len(m)] + 1
+  r <- sol$solution[m + 1L]
+  stopifnot(all(w >= 1 - 1e-7), max(abs(H %*% w - r)) < 1e-6)
+  list(weights = w, degree = r)
+}
+
+regularization <- regularify(gas)
+is_regularizable <- !is.null(regularization)
+```
+
+`r if (is_regularizable) "The original graph is regularizable, so no diagonal perturbation is needed." else "The original graph is not regularizable; therefore, we apply the diagonal perturbation $B=A+0.15I$ before computing power."` The value 0.15 follows the numerical example in the lecture; it is not an observed gas flow. 
+
+```{r power-function}
+# Iterative solution of p = B %*% (1 / p) for a symmetric,
+# nonnegative B with regularizable support.
+# Compare successive iterates two steps apart, then rescale.
+compute_power <- function(B, tol = 1e-8, max_iter = 100000L) {
+  stopifnot(is.matrix(B), nrow(B) == ncol(B),
+            all(is.finite(B)), all(B >= 0),
+            isTRUE(all.equal(B, t(B))), all(rowSums(B) > 0))
+  k <- nrow(B)
+  previous_two <- rep(1, k)                    # x_0
+  previous_one <- as.vector(B %*% (1 / previous_two)) # x_1
+  converged <- FALSE
+  iterations <- 1L
+
+  for (iter in seq_len(max_iter)) {
+    current <- as.vector(B %*% (1 / previous_one)) # x_2, x_3, ...
+    iterations <- iterations + 1L
+    if (any(!is.finite(current)) || any(current <= 0)) {
+      stop("The power iteration produced nonpositive/nonfinite scores.")
+    }
+    if (sum(abs(current - previous_two)) < tol) {
+      converged <- TRUE
+      break
+    }
+    previous_two <- previous_one
+    previous_one <- current
+  }
+  if (!converged) {
+    stop("Power iteration did not converge. Increase max_iter or check weights.")
+  }
+
+  # If z approximates a two-step subsequence limit, then
+  # B(1/z) = gamma*z. Rescale z by sqrt(gamma).
+  z <- current
+  gamma <- median(as.vector(B %*% (1 / z)) / z)
+  p <- sqrt(gamma) * z
+  residual <- max(abs(p - as.vector(B %*% (1 / p))))
+
+  list(vector = p, iterations = iterations, gamma = gamma,
+       residual = residual)
+}
+```
+
+```{r compute-power}
+epsilon <- if (is_regularizable) 0 else 0.15
+B <- A + diag(epsilon, n)
+power_fit <- compute_power(B)
+power <- power_fit$vector
+names(power) <- V(gas)$name
+
+if (power_fit$residual > 1e-5) {
+  stop("Power fixed-point residual is higher than expected; inspect convergence.")
+}
+```
+
+```{r power-top-six}
+knitr::kable(
+  tibble(country = V(gas)$name, power = power) %>%
+    mutate(rank = rank(-power, ties.method = "min")) %>%
+    arrange(rank) %>% select(rank, country, power) %>% slice_head(n = 6),
+  digits = 3, caption = "Top 6 countries by network power"
+)
+```
+
+
+```{r comparison-data}
+scores <- tibble(
+  country = V(gas)$name,
+  code = V(gas)$short_name,
+  katz = katz,
+  power = power
+) %>%
+  mutate(katz_rank = rank(-katz, ties.method = "min"),
+         power_rank = rank(-power, ties.method = "min"))
+
+```
+
+```{r score-comparison, fig.width=12, fig.height=10, out.width="100%"}
+p_katz_scores <- plot_node_scores(katz, "Katz centrality", "#397AB8")
+p_power_scores <- plot_node_scores(power, "Network power", "#D87547")
+p_katz_scores | p_power_scores
+```
+
+## Rankings and Agreement
+
+```{r correlations}
+tau <- cor(scores$katz, scores$power, method = "kendall")
+spearman <- cor(scores$katz, scores$power, method = "spearman")
+knitr::kable(
+  tibble(method = c("Kendall tau", "Spearman rho"),
+         correlation = c(tau, spearman)), digits = 4,
+  caption = "Rank association between centrality and power")
+```
+
+ `r if (tau > 0 && spearman > 0) "Both coefficients indicate that countries with higher Katz centrality tend to have higher power." else "The coefficients describe the direction and strength of the observed rank association."`  
+ where
+ Germany occupies the first place in both ranking lists (Katz = 11,628, first place; Power = 18,561, first place), while the Slovak Republic occupies one of the top places in both ranking lists (Katz = 4,449, sixth place; Power = 10,064, third place). the Netherlands (Katz 8,410, second place) and the Czech Republic (Katz 7,975, third place), the Netherlands (Katz 8,410, second place) and the Bohemian Republic (Katz 7,975, third place), Italy (Power 10,856, 2nd position) and Turkey (Power 6.840, 4th position) significantly improve their points in the Power Index.
+
+ 
+
+# Powerful but not central (and vice versa)
+
+We use the **75th percentile** of each distribution to distinguish countries with high Katz centrality from countries with high network power.
+
+- **Central but not powerful:** Katz centrality is at or above its 75th percentile, while power is below its own threshold.
+- **Powerful but not central:** power is at or above its 75th percentile, while Katz centrality is below its own threshold.
+
+```{r country-classification}
+q_katz <- unname(quantile(scores$katz, 0.75))
+q_power <- unname(quantile(scores$power, 0.75))
+
+scores <- scores %>%
+  mutate(category = case_when(
+    katz >= q_katz & power >= q_power ~ "Both high",
+    katz < q_katz & power >= q_power ~ "Powerful, not central",
+    katz >= q_katz & power < q_power ~ "Central, not powerful",
+    TRUE ~ "Neither high"
+  ))
+
+c_only <- scores %>% filter(category == "Central, not powerful") %>% arrange(desc(katz))
+p_only <- scores %>% filter(category == "Powerful, not central") %>% arrange(desc(power))
+both <- scores %>% filter(category == "Both high")
+fmt_group <- function(x) if (nrow(x)) paste(x$country, collapse = ", ") else "none"
+```
+
+```{r side-by-side-tables, echo=FALSE, results="asis"}
+katz_table <- c_only %>%
+  select(Country = country, Katz = katz, Power = power,
+         `Katz rank` = katz_rank, `Power rank` = power_rank)
+power_table <- p_only %>%
+  select(Country = country, Katz = katz, Power = power,
+         `Katz rank` = katz_rank, `Power rank` = power_rank)
+
+left <- as.character(knitr::kable(katz_table, format = "html", digits = 3))
+right <- as.character(knitr::kable(power_table, format = "html", digits = 3))
+
+cat('
+<style>
+.gas-table-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;align-items:start;margin:18px 0 24px;}
+.gas-table-panel{min-width:0;border:1px solid #dce3e9;border-radius:8px;overflow-x:auto;background:#fff;}
+.gas-table-panel h4{margin:0;padding:12px 10px;font-size:15px;line-height:1.35;font-weight:700;color:white;}
+.gas-table-panel.katz h4{background:#397AB8}.gas-table-panel.power h4{background:#B95D35}
+.gas-table-panel table{width:100%;margin:0;border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums;}
+.gas-table-panel th,.gas-table-panel td{padding:9px 5px!important;border-bottom:1px solid #e6ebef;text-align:right;white-space:nowrap;}
+.gas-table-panel th{background:#f1f5f8;font-size:12px;line-height:1.25;white-space:normal;}
+.gas-table-panel th:first-child,.gas-table-panel td:first-child{text-align:left!important;white-space:normal;padding-left:9px!important;}
+.gas-table-panel tbody tr:nth-child(even){background:#f8fafc}.gas-table-panel tbody tr:last-child td{border-bottom:0}
+@media(max-width:760px){.gas-table-grid{grid-template-columns:1fr;}}
+</style>
+<div class="gas-table-grid">
+<div class="gas-table-panel katz"><h4>Central but not powerful</h4>',
+left,
+'</div><div class="gas-table-panel power"><h4>Powerful but not central</h4>',
+right, '</div></div>
+', sep = "")
+```
+
+
+The longer rectangles indicate greater differences between the Katz centrality index and power. First place is the highest position.
+
+```{r ranking-comparison, fig.width=10, fig.height=6, out.width="100%"}
+comparison <- bind_rows(c_only, p_only) %>%
+  mutate(rank_gap = katz_rank - power_rank,
+         country = reorder(country, rank_gap),
+         category = factor(category, levels = c(
+           "Central, not powerful", "Powerful, not central")))
+
+if (nrow(comparison) > 0) {
+  ggplot(comparison, aes(y = country)) +
+    geom_segment(aes(x = katz_rank, xend = power_rank, yend = country),
+                 colour = "#A0AAB5", linewidth = 1.2) +
+    geom_point(aes(x = katz_rank, colour = "Katz centrality"), size = 3.5) +
+    geom_point(aes(x = power_rank, colour = "Network power"), size = 3.5) +
+    geom_text(aes(x = katz_rank, label = katz_rank),
+              colour = "#397AB8", vjust = -1.1, size = 3.4) +
+    geom_text(aes(x = power_rank, label = power_rank),
+              colour = "#B95D35", vjust = 1.8, size = 3.4) +
+    scale_colour_manual(name = NULL, values = c(
+      "Katz centrality" = "#397AB8", "Network power" = "#D87547")) +
+    scale_x_continuous(breaks = sort(unique(c(1, seq(5, nrow(scores), 5)))),
+                       limits = c(0, nrow(scores) + 1)) +
+    scale_y_discrete(expand = expansion(add = 0.8)) +
+    facet_wrap(~category, ncol = 1, scales = "free_y") +
+    labs(title = "When centrality and power disagree",
+         x = "Ranking position (1 = highest)", y = NULL) +
+    theme_minimal(base_size = 12, base_family = "sans") +
+    theme(legend.position = "bottom", panel.grid.major.y = element_blank(),
+          panel.grid.minor = element_blank(),
+          strip.background = element_rect(fill = "#F1F5F8", colour = NA),
+          strip.text = element_text(face = "bold", hjust = 0),
+          plot.title = element_text(face = "bold"),
+          panel.spacing = grid::unit(1.2, "lines"))
+} else {
+  cat("No countries meet the contrasting criteria.")
+}
+```
+
+**Interpretation.** `r fmt_group(p_only)` have high power without high Katz centrality, whereas `r fmt_group(c_only)` show the opposite pattern.  The `r nrow(both)` countries in both top-quartile groups show that these two forms of importance can coexist.
+
+Central but not popular (Czech Republic, Austria, Russia, Poland): These states lie in transit or transport corridors, where their numerous connections increase their Katzian centrality, However, their status as partners or the network structure constrains their unilateral influence relative to their Katzian centrality (which is most evident in the case of the Czech Republic, which ranks third in Katzian centrality but sixteenth in influence).
+
+Powerful but not central (Italy, Turkey, Spain, Romania): These states often function as regional gateways, destinations, or transit routes from the periphery to the centre, rather than as dense, multi-hub internal road connections. Consequently, although they have a low Katzian centrality, they exert a great deal of influence on the neighbouring states to which they are connected.
+
+
+# Two Comparable Network Plots
+
+Diagrams  using  map for  **pipeline gas flow to edge width**.
+To compare shapes rather than unrelated raw units, each measure is normalized by its own maximum: $s_i^{relative}=s_i/\max_j(s_j)$. 
+
+```{r network-plots-setup}
+# Reuse the exact layout and edge scale from Section 1.
+plot_gas_network <- function(g, coords, raw_values, main_title, node_color) {
+  g2 <- g
+  V(g2)$display_score <- raw_values / max(raw_values)
+
+  ggraph(g2, layout = "manual", x = coords[, 1], y = coords[, 2]) +
+    geom_edge_link(aes(edge_width = weight, edge_colour = strongest),
+                   alpha = 0.78, lineend = "round", show.legend = TRUE) +
+    scale_edge_colour_manual(values = c("FALSE" = "#8394A8", "TRUE" = "#34495E"), guide = "none") +
+    flow_scale() +
+    geom_node_point(aes(size = display_score),
+                    shape = 21, fill = node_color,
+                    color = "white", stroke = 0.65, alpha = 0.96) +
+    scale_size_area(name = "Relative node score",
+                    max_size = 13, limits = c(0, 1),
+                    breaks = c(0.25, 0.5, 0.75, 1)) +
+    geom_node_text(aes(label = short_name),
+                   repel = TRUE, seed = 99, size = 3.15, color = "#243447",
+                   max.overlaps = Inf) +
+    labs(title = main_title,
+         subtitle = "Node area: relative score  |  Edge width: cumulative gas flow") +
+    theme_graph(base_family = "sans") +
+    theme(plot.title = element_text(face = "bold", size = 15),
+          plot.subtitle = element_text(size = 10),
+          legend.position = "bottom",
+          legend.box = "vertical",
+          plot.margin = margin(12, 12, 12, 12))
+}
+```
+
+
+```{r network-side-by-side, fig.width=15, fig.height=8, out.width="100%"}
+p_katz <- plot_gas_network(gas, coords, scores$katz,
+                           "Katz centrality", "#397AB8")
+p_power <- plot_gas_network(gas, coords, scores$power,
+                            "Network power", "#D87547")
+
+(p_katz | p_power) + plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+```
+
+**Visual interpretation.** The thickest, darkest connection is **`r strongest_links`**, with a cumulative flow of **`r round(max_flow, 3)`**.
+
+
+Katzian diagram (blue). Transit hubs in the Midwest and North-West (e.g. Germany, the Netherlands, the Czech Republic, Belgium). The areas surrounding the transit hubs in the Midwest and North-West tend to be shrinking (e.g. Germany, the Netherlands, 
+
+Power  graph (orange): The area of the nodes is expanding, particularly with regard to external and regional access nodes (Italy, Turkey, Spain, Romania, as well as Germany and the Slovak Republic), which visually illustrates the strength of bilateral access nodes compared to the centrality of internal routes.
+
+
+
+
